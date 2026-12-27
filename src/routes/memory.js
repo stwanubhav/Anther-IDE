@@ -1,0 +1,10 @@
+'use strict';
+const express = require('express');
+const mem = require('../services/memoryService');
+const router = express.Router();
+router.get('/', (req, res) => res.json({ memories: mem.listMemories({ scope: req.query.scope || null, projectId: req.query.projectId || null, category: req.query.category || null, search: req.query.q || '' }) }));
+router.post('/', (req, res) => { try { res.json({ memory: mem.createMemory(req.body || {}) }); } catch (e) { res.status(400).json({ error: e.message }); } });
+router.put('/:id', (req, res) => { try { res.json({ memory: mem.updateMemory(req.params.id, req.body || {}) }); } catch (e) { res.status(400).json({ error: e.message }); } });
+router.delete('/:id', (req, res) => res.json(mem.deleteMemory(req.params.id)));
+router.post('/preview', (req, res) => res.json(mem.buildMemoryContextBlock({ query: req.body?.query || '', projectId: req.body?.projectId || null })));
+module.exports = router;

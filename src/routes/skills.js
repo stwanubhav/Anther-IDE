@@ -1,0 +1,15 @@
+'use strict';
+const express = require('express');
+const path = require('path');
+const multer = require('multer');
+const { PATHS, MAX_UPLOAD_SIZE } = require('../config');
+const sk = require('../services/skillService');
+const router = express.Router();
+const upload = multer({ dest: path.join(PATHS.uploads, 'tmp'), limits: { fileSize: MAX_UPLOAD_SIZE } });
+router.get('/', (req, res) => res.json({ skills: sk.listSkills({ projectId: req.query.projectId || null }) }));
+router.post('/sync', (_req, res) => res.json({ ...sk.syncSkillsFromDisk(), skills: sk.listSkills() }));
+router.post('/', (req, res) => { try { res.json({ skill: sk.saveSkill(req.body || {}), skills: sk.listSkills() }); } catch (e) { res.status(400).json({ error: e.message }); } });
+router.put('/:id', (req, res) => { try { const b = req.body || {}; res.json({ skill: (b.instructions !== undefined || b.name !== undefined) ? sk.saveSkill({ ...b, id: req.params.id }) : sk.toggleSkill(req.params.id, b) }); } catch (e) { res.status(400).json({ error: e.message }); } });
+router.post('/import', upload.single('file'), (req, res) => { try { if (!req.file) return res.status(400).json({ error: 'Upload a .md or .zip file' }); res.json({ imported: sk.importSkillFromUpload(req.file), skills: sk.listSkills() }); } catch (e) { res.status(400).json({ error: e.message }); } });
+router.delete('/:id', (req, res) => res.json(sk.deleteSkill(req.params.id)));
+module.exports = router;
