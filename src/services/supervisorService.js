@@ -11,6 +11,99 @@ const { recordTokenUsage } = require('./tokenService');
 
 const IGNORE = new Set(['node_modules', '.git', '.npm-cache', '__pycache__']);
 
+const OUTPUT_FILE_RX = /`?([a-zA-Z0-9_./-]+\.(?:pptx|ppt|pdf|docx|doc|xlsx|xls|csv|html|htm|js|ts|py|md|json|png|jpg|jpeg|webp|svg|zip))`?/gi;
+
+/**
+ * Automatically analyzes a task prompt (NO manual file extension required!)
+ * to infer task type, likely deliverable file patterns, and verification strategy.
+ */
+function analyzeTaskIntent(taskText = '') {
+  const text = String(taskText || '').trim();
+  const lower = text.toLowerCase();
+  const explicit = new Set();
+  let m;
+  OUTPUT_FILE_RX.lastIndex = 0;
+  while ((m = OUTPUT_FILE_RX.exec(text)) !== null) {
+    const f = m[1].replace(/^\.\//, '');
+    if (!/\.(zip|png|jpg|jpeg)$/i.test(f) || /output|result|save|export|final|chart|poster|diagram/i.test(lower)) {
+      if (!f.includes('question-ppt-maker') && !f.includes('WhatsApp')) explicit.add(f);
+    }
+  }
+
+  let taskType = 'general';
+  let inferredPatterns = [];
+  if (/\b(pptx?|powerpoint|presentation|slide\s*deck|slides|pyq\s*deck)\b/i.test(lower)) {
+    taskType = 'presentation';
+    inferredPatterns = ['*.pptx'];
+  } else if (/\b(xlsx?|excel|spreadsheet|workbook)\b/i.test(lower)) {
+    taskType = 'spreadsheet';
+    inferredPatterns = ['*.xlsx'];
+  } else if (/\b(docx?|word\s+doc(?:ument)?)\b/i.test(lower)) {
+    taskType = 'document';
+    inferredPatterns = ['*.docx'];
+  } else if (/\b(pdf\s+(?:report|file|doc|export|generate)|generate\s+.*\bpdf|export\s+.*\bpdf)\b/i.test(lower)) {
+    taskType = 'pdf';
+    inferredPatterns = ['*.pdf'];
+  } else if (/\b(website|web\s*app|landing\s*page|dashboard\.html|build\s+.*\bhtml)\b/i.test(lower)) {
+    taskType = 'web';
+    inferredPatterns = ['*.html'];
+  } else if (/\b(csv\s+(?:file|export|report)|export\s+.*\bcsv)\b/i.test(lower)) {
+    taskType = 'data';
+    inferredPatterns = ['*.csv'];
+  } else if (/\b(python\s+script|write\s+a\s+py(?:thon)?|build\s+a\s+script)\b/i.test(lower)) {
+    taskType = 'python';
+    inferredPatterns = ['*.py'];
+  } else if (/\b(fix|debug|refactor|explain|review|analy[sz]e|check|answer|question)\b/i.test(lower)) {
+    taskType = 'code-or-qa';
+    inferredPatterns = [];
+  }
+
+  return {
+    taskType,
+    inferredPatterns,
+    explicitFiles: [...explicit].slice(0, 6),
+    autoPattern: inferredPatterns.join(', '),
+    summary: inferredPatterns.length
+      ? `Auto-detected ${taskType} task → tracking ${inferredPatterns.join(', ')}`
+      : `Auto-detected ${taskType} task → verifying dynamically from AI output`,
+  };
+}
+
+/**
+ * Extracts concrete file paths that the Worker AI claims to have created/saved in its response,
+ * and checks on disk which ones actually exist vs are missing.
+ */
+function verifyMentionedOutputs(workerText = '', projectRootRel = '.') {
+  const text = String(workerText || '');
+  const root = workspaceService.getProjectRoot(projectRootRel);
+  const candidates = new Set();
+  // Look for lines mentioning creation/output/saving/building
+  const claimLines = text.split(/\r?\n/).filter((l) => /creat|sav|generat|built|build|wrote|written|export|output|ready|saved\s+to|file:/i.test(l));
+  for (const line of claimLines) {
+    OUTPUT_FILE_RX.lastIndex = 0;
+    let m;
+    while ((m = OUTPUT_FILE_RX.exec(line)) !== null) {
+      const f = m[1].replace(/^\.\//, '');
+      if (!f.includes('..') && !f.startsWith('http') && !f.includes('SKILL.md')) candidates.add(f);
+    }
+  }
+  const verified = [];
+  const missing = [];
+  for (const rel of [...candidates].slice(0, 8)) {
+    try {
+      const full = path.resolve(root, rel);
+      if (full.startsWith(root + path.sep) && fs.existsSync(full)) {
+        const st = fs.statSync(full);
+        if (st.isFile() && st.size > 0) verified.push({ path: rel, name: path.basename(rel), size: st.size, mtime: st.mtime.toISOString() });
+        else if (st.isFile()) missing.push(rel);
+      } else {
+        missing.push(rel);
+      }
+    } catch (_) {}
+  }
+  return { checked: candidates.size > 0, verified, missing };
+}
+
 function getSupervisorConfigRaw() {
   const row = getDb().prepare("SELECT * FROM supervisor_config WHERE id='default'").get();
   if (!row) {
@@ -238,11 +331,15 @@ function parseSupervisorJson(raw) {
 function collectRecentWorkerContext(conversationId, fallbackWorkerText = '') {
   const db = getDb();
   let latestWorkerText = String(fallbackWorkerText || '').trim();
+  let firstUserGoal = '';
   let recentToolSummary = [];
   let prevSupervisorNotes = [];
 
   if (conversationId) {
     try {
+      const firstUser = db.prepare("SELECT content FROM messages WHERE conversation_id=? AND role='user' AND content NOT LIKE '[Supervisor AI%' ORDER BY created_at ASC, rowid ASC LIMIT 1").get(conversationId);
+      if (firstUser?.content) firstUserGoal = String(firstUser.content).trim();
+
       const recentMsgs = db.prepare('SELECT id, role, content, model_id, metadata_json, created_at FROM messages WHERE conversation_id=? ORDER BY created_at DESC, rowid DESC LIMIT 18').all(conversationId);
       if (!latestWorkerText) {
         const lastNonEmpty = recentMsgs.find((m) => m.role === 'assistant' && String(m.content || '').trim());
@@ -267,6 +364,7 @@ function collectRecentWorkerContext(conversationId, fallbackWorkerText = '') {
   }
 
   return {
+    firstUserGoal,
     latestWorkerText: latestWorkerText || '(no text response emitted yet — check recent tool calls and workspace files)',
     recentToolSummary,
     prevSupervisorNotes,
@@ -291,9 +389,19 @@ async function evaluateWorkerOutput({ conversationId, projectRootRel = '.', work
   if (!cfg.base_url || !cfg.model_id) throw new Error('Supervisor AI is not configured. Open /setup to configure API key & model.');
   if (cfg.provider_type !== 'ollama' && !cfg.api_key) throw new Error('Supervisor AI API key is missing. Open /setup.');
 
-  const taskGoal = cfg.task_goal.trim() || 'Complete the user\'s requested task thoroughly and produce the expected output file(s).';
-  const fileCheck = checkExpectedOutputFiles(cfg.expected_output_pattern, projectRootRel);
   const workerCtx = collectRecentWorkerContext(conversationId, workerText);
+  // Zero-config Auto-Analysis: derive task goal from chat automatically if /setup task_goal is blank!
+  const taskGoal = cfg.task_goal.trim() || workerCtx.firstUserGoal || 'Complete the user\'s requested task thoroughly and verify all outputs.';
+  const intent = analyzeTaskIntent(taskGoal);
+  const rawPattern = String(cfg.expected_output_pattern || '').trim();
+  const isAutoPattern = !rawPattern || rawPattern.toLowerCase() === 'auto';
+  const effectivePattern = isAutoPattern ? intent.autoPattern : rawPattern;
+  const fileCheck = checkExpectedOutputFiles(effectivePattern, projectRootRel);
+  const mentionedCheck = verifyMentionedOutputs(workerCtx.latestWorkerText, projectRootRel);
+  const allMatched = [...fileCheck.matched];
+  for (const vf of mentionedCheck.verified) {
+    if (!allMatched.some((x) => x.path === vf.path)) allMatched.push(vf);
+  }
 
   // Build workspace snapshot (depth 3, including dot folders like .agents!)
   let wsSummary = '(empty)';
@@ -323,10 +431,14 @@ async function evaluateWorkerOutput({ conversationId, projectRootRel = '.', work
 
   const userPayload = [
     `## TASK GOAL TO ACHIEVE\n${taskGoal}`,
+    `## AUTO-ANALYSIS (No Extension Needed)\n${intent.summary}${isAutoPattern ? ' [mode: AUTO]' : ` [manual pattern: ${effectivePattern}]`}`,
     `## ROUND\n${round} of ${cfg.max_rounds}`,
     fileCheck.checked
-      ? `## REQUIRED OUTPUT FILE CHECK (${cfg.expected_output_pattern})\n${fileCheck.found ? `FOUND (${fileCheck.matched.length}):\n` + fileCheck.matched.slice(0, 10).map((f) => `- ${f.path} (${f.size} bytes, ${f.mtime})`).join('\n') : 'NOT FOUND YET on disk! Task is NOT done.'}`
-      : `## REQUIRED OUTPUT FILE CHECK\nNo specific filename pattern configured.`,
+      ? `## DELIVERABLE FILE CHECK (${effectivePattern})\n${fileCheck.found ? `FOUND (${fileCheck.matched.length}):\n` + fileCheck.matched.slice(0, 10).map((f) => `- ${f.path} (${f.size} bytes, ${f.mtime})`).join('\n') : 'NOT FOUND YET on disk! Task is NOT done.'}`
+      : `## DELIVERABLE FILE CHECK\nNo fixed file extension required — judge completion directly from Worker output, tool calls, and workspace files.`,
+    mentionedCheck.checked
+      ? `## FILES MENTIONED IN WORKER OUTPUT\nVerified on disk: ${mentionedCheck.verified.map((f) => `${f.path} (${f.size}B)`).join(', ') || 'none'}\nMissing on disk: ${mentionedCheck.missing.join(', ') || 'none'}`
+      : '',
     `## LIVE WORKSPACE FILES\n${wsSummary}`,
     workerCtx.recentToolSummary.length ? `## RECENT WORKER TOOL CALLS (newest last)\n${workerCtx.recentToolSummary.join('\n')}` : '',
     workerCtx.prevSupervisorNotes.length ? `## PREVIOUS SUPERVISOR ROUNDS (DO NOT REPEAT)\n${workerCtx.prevSupervisorNotes.join('\n')}` : '',
@@ -390,17 +502,24 @@ async function evaluateWorkerOutput({ conversationId, projectRootRel = '.', work
     reply = `Do NOT stop at planning. ${fileCheck.checked && !fileCheck.found ? `Create and verify "${cfg.expected_output_pattern}" directly now, using the files already in the workspace (do not re-extract already existing folders).` : 'Continue directly from your current workspace state and finish the remaining task goal steps now.'}`;
   }
 
-  // Hard safety guard: NEVER accept DONE if a required output file pattern was configured and NOT found on disk!
+  // Hard safety guard #1: NEVER accept DONE if a required/auto-detected output file pattern is NOT found on disk!
   if (decision === 'DONE' && cfg.require_output_file && fileCheck.checked && !fileCheck.found) {
     decision = 'CONTINUE';
-    reason = `Output file matching "${cfg.expected_output_pattern}" is NOT on disk yet! (Overrode premature DONE.)`;
-    reply = `The required output file matching "${cfg.expected_output_pattern}" has NOT been created in the workspace yet. Do not stop until you generate it, save it in the workspace, verify it exists and is non-empty, and report its exact path.`;
+    reason = `Deliverable matching "${effectivePattern}" is NOT on disk yet! (${isAutoPattern ? 'Auto-detected' : 'Overrode premature DONE.'})`;
+    reply = `The expected deliverable matching "${effectivePattern}" has NOT been created in the workspace yet. Do not stop until you generate it, save it in the workspace, verify it exists and is non-empty, and report its exact path.`;
+  }
+
+  // Hard safety guard #2: Catch hallucinated files the Worker claimed to create/save that don't actually exist on disk!
+  if (decision === 'DONE' && cfg.require_output_file && mentionedCheck.missing.length > 0 && !fileCheck.found) {
+    decision = 'CONTINUE';
+    reason = `Worker mentioned missing file(s): ${mentionedCheck.missing.join(', ')}`;
+    reply = `You referenced ${mentionedCheck.missing.join(', ')}, which do NOT exist (or are empty) on disk yet. Actually create, save, and verify them before finishing.`;
   }
 
   if (decision !== 'DONE' && !reply) {
     reply = workerError
       ? `Recover from the previous issue (${workerError.slice(0, 120)}) and continue directly from the files already in the workspace until finished: ${taskGoal.slice(0, 400)}`
-      : `Continue directly from your latest progress and workspace files until the goal is finished and verified${cfg.expected_output_pattern ? ` (output required: ${cfg.expected_output_pattern})` : ''}.`;
+      : `Continue directly from your latest progress and workspace files until the goal is finished and verified${effectivePattern ? ` (expected deliverable: ${effectivePattern})` : ''}.`;
   }
 
   const workerOutputPreview = (workerSummary ? `[Summary] ${workerSummary}\n` : '') + workerCtx.latestWorkerText.slice(0, 600);
@@ -408,16 +527,18 @@ async function evaluateWorkerOutput({ conversationId, projectRootRel = '.', work
     conversationId, round, decision, reason,
     workerOutputPreview,
     forwardedReply: decision === 'DONE' ? '' : reply,
-    filesFound: fileCheck.matched, modelId: cfg.model_id, latencyMs: res.latencyMs,
+    filesFound: allMatched, modelId: cfg.model_id, latencyMs: res.latencyMs,
   });
 
-  return { decision, reason, reply, workerOutputPreview, workerSummary, fileCheck, logEntry, latencyMs: res.latencyMs };
+  return { decision, reason, reply, workerOutputPreview, workerSummary, intent, fileCheck: { ...fileCheck, matched: allMatched, autoDetected: isAutoPattern, effectivePattern }, logEntry, latencyMs: res.latencyMs };
 }
 
 module.exports = {
   getSupervisorConfig,
   saveSupervisorConfig,
   checkExpectedOutputFiles,
+  analyzeTaskIntent,
+  verifyMentionedOutputs,
   listSupervisorLogs,
   clearSupervisorLogs,
   fetchSupervisorModels,

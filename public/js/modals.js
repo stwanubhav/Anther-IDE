@@ -286,11 +286,12 @@ export function createModals(state, hooks) {
           <div class="card-title"><span>2. Task Goal &amp; Output File Tracker</span><span id="sup-file-status">${fileBadgeHtml(fc)}</span></div>
           <div class="field"><label>Task Goal to Track</label><textarea name="task_goal" rows="3" placeholder="Example: Create the complete Physics PYQ PowerPoint presentation from all uploaded page images and save it as a .pptx output file in the workspace.">${esc(cfg.task_goal || '')}</textarea></div>
           <div class="grid-3" style="align-items:end">
-            <div class="field" style="margin-bottom:0"><label>Required Output File / Pattern</label><input type="text" name="expected_output_pattern" id="sup-pattern-input" value="${esc(cfg.expected_output_pattern || '*.pptx')}" placeholder="*.pptx, report.pdf" /></div>
+            <div class="field" style="margin-bottom:0"><label>Output File / Pattern (optional — blank = Auto-Detect)</label><input type="text" name="expected_output_pattern" id="sup-pattern-input" value="${esc(cfg.expected_output_pattern || '')}" placeholder="Blank = auto (no extension needed)" /></div>
             <div class="field" style="margin-bottom:0"><label>Max Autonomous Rounds (1–50)</label><input type="number" name="max_rounds" min="1" max="50" value="${Number(cfg.max_rounds) || 15}" /></div>
-            <div><button type="button" id="sup-check-files" class="btn btn-ghost btn-sm" style="width:100%">Check Files Now</button></div>
+            <div><button type="button" id="sup-check-files" class="btn btn-ghost btn-sm" style="width:100%">Analyze &amp; Check</button></div>
           </div>
-          <div id="sup-files-detail" style="margin-top:8px;font-size:11.5px;color:var(--text-2)"></div>
+          <div id="sup-auto-analysis" style="margin-top:8px;font-size:11.5px;color:var(--cyan)"></div>
+          <div id="sup-files-detail" style="margin-top:6px;font-size:11.5px;color:var(--text-2)"></div>
           <div class="check-row" style="margin-bottom:0">
             <label class="check-label"><input type="checkbox" name="require_output_file" ${cfg.require_output_file !== false ? 'checked' : ''} /> Require output file exists on disk before accepting DONE</label>
             <label class="check-label"><input type="checkbox" name="auto_answer_questions" ${cfg.auto_answer_questions !== false ? 'checked' : ''} /> Auto-answer Worker AI questions</label>
@@ -367,13 +368,33 @@ export function createModals(state, hooks) {
       } finally { btn.textContent = 'Test Connection'; }
     });
 
+    const autoAnalysisEl = body.querySelector('#sup-auto-analysis');
+    const goalEl = form.querySelector('[name="task_goal"]');
+    let analyzeTimer = null;
+    async function runAutoAnalyze() {
+      try {
+        const res = await api('/api/supervisor/analyze', { method: 'POST', body: { task_goal: goalEl.value } });
+        if (autoAnalysisEl && res.analysis) {
+          autoAnalysisEl.textContent = `✨ ${res.analysis.summary}`;
+        }
+      } catch (_) {}
+    }
+    goalEl?.addEventListener('input', () => { clearTimeout(analyzeTimer); analyzeTimer = setTimeout(runAutoAnalyze, 350); });
+    runAutoAnalyze();
+
     body.querySelector('#sup-check-files').addEventListener('click', async () => {
-      const pat = body.querySelector('#sup-pattern-input').value;
-      const r = await api(`/api/supervisor/check-files?pattern=${encodeURIComponent(pat)}`);
+      const pat = body.querySelector('#sup-pattern-input').value.trim();
+      await runAutoAnalyze();
+      let effectivePat = pat;
+      if (!effectivePat) {
+        const an = await api('/api/supervisor/analyze', { method: 'POST', body: { task_goal: goalEl.value } });
+        effectivePat = an.analysis?.autoPattern || '';
+      }
+      const r = await api(`/api/supervisor/check-files?pattern=${encodeURIComponent(effectivePat)}`);
       fileStatus.innerHTML = fileBadgeHtml(r);
       filesDetail.innerHTML = r.matched?.length
         ? r.matched.slice(0, 12).map((f) => `<span class="badge green" style="margin:2px">📄 ${esc(f.path)} (${formatBytes(f.size)})</span>`).join('')
-        : (r.checked ? `No non-empty files match <code>${esc(pat)}</code> in workspace yet.` : '');
+        : (r.checked ? `No non-empty files match <code>${esc(effectivePat)}</code> in workspace yet.` : 'Auto mode: verifies deliverables dynamically from AI output.');
     });
 
     form.addEventListener('submit', async (e) => {

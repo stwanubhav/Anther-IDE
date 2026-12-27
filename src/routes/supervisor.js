@@ -56,6 +56,14 @@ router.get('/check-files', (req, res) => {
   res.json(sup.checkExpectedOutputFiles(pattern, '.'));
 });
 
+// Zero-extension Auto-Analysis preview for any task description
+router.post('/analyze', (req, res) => {
+  const text = String(req.body?.task_goal || '');
+  const analysis = sup.analyzeTaskIntent(text);
+  const fileCheck = analysis.autoPattern ? sup.checkExpectedOutputFiles(analysis.autoPattern, '.') : { checked: false, matched: [], found: true };
+  res.json({ analysis, fileCheck });
+});
+
 router.get('/logs', (req, res) => {
   res.json({ logs: sup.listSupervisorLogs({ conversationId: req.query.conversationId || null, limit: Number(req.query.limit) || 40 }) });
 });

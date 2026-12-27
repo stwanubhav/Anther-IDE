@@ -310,7 +310,7 @@ print("Files:", os.listdir(".")[:20])</textarea>
             <div class="kv-row"><span>Supervisor Model</span><code class="mono">${esc(cfg.model_id || '(not set)')}</code></div>
             <div class="kv-row"><span>API Endpoint</span><code class="mono">${esc(cfg.base_url || '-')}</code></div>
             <div class="kv-row"><span>API Key</span><span class="badge ${cfg.has_api_key ? 'green' : 'amber'}">${cfg.has_api_key ? esc(cfg.api_key_masked) : 'Not configured'}</span></div>
-            <div class="kv-row"><span>Required Output</span><code class="mono">${esc(cfg.expected_output_pattern || 'None')}</code></div>
+            <div class="kv-row"><span>Required Output</span><code class="mono">${esc(cfg.expected_output_pattern || 'Auto-Detect (no extension needed)')}</code></div>
             <div class="kv-row"><span>Max Rounds</span><span class="mono">${cfg.max_rounds || 15}</span></div>
           </div>
           <div class="ws-card">
