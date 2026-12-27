@@ -6,7 +6,7 @@ const path = require('path');
 const AdmZip = require('adm-zip');
 const { PATHS, ensureDirectories } = require('../config');
 const { getDb, getSetting } = require('../db');
-const { parseSkillMarkdown, buildSkillMarkdown, slugifySkillName } = require('../utils/frontmatter');
+const { parseSkillMarkdown, buildSkillMarkdown, slugifySkillName, extractAutoKeywords } = require('../utils/frontmatter');
 const { estimateTextTokens } = require('../utils/tokens');
 
 const BUILTIN_SKILLS = [
@@ -36,6 +36,9 @@ const BUILTIN_SKILLS = [
   },
 ];
 
+const IGNORE_ASSET_DIRS = new Set(['node_modules', '.git', '__pycache__']);
+const STRONG_TERMS = new Set(['pptx', 'ppt', 'powerpoint', 'pyq', 'docx', 'xlsx', 'pdf', 'slide', 'slides', 'deck']);
+
 function seedBuiltinSkills() {
   ensureDirectories();
   for (const s of BUILTIN_SKILLS) {
@@ -47,33 +50,108 @@ function seedBuiltinSkills() {
   }
 }
 
+function getWorkspaceSkillRoots() {
+  return [
+    PATHS.skills,
+    path.join(PATHS.workspace, '.agents', 'skills'),
+    path.join(PATHS.workspace, '.agent', 'skills'),
+  ];
+}
+
+function listSkillBundleFiles(skillFilePath) {
+  if (!skillFilePath) return [];
+  const base = path.dirname(skillFilePath);
+  if (!fs.existsSync(base)) return [];
+  const out = [];
+  function walk(dir, rel = '') {
+    let entries = [];
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch (_) { return; }
+    for (const e of entries) {
+      if (IGNORE_ASSET_DIRS.has(e.name)) continue;
+      const full = path.join(dir, e.name);
+      const r = rel ? `${rel}/${e.name}` : e.name;
+      if (e.isDirectory()) walk(full, r);
+      else if (r !== 'SKILL.md') out.push(r);
+    }
+  }
+  walk(base);
+  return out.slice(0, 60);
+}
+
+function formatLoadedSkill(s) {
+  if (!s) return '';
+  const skillDir = s.file_path ? path.dirname(s.file_path) : '';
+  const bundle = listSkillBundleFiles(s.file_path);
+  const metaLines = [
+    `### Skill: ${s.name} (\`${s.slug}\`)`,
+    skillDir ? `**Skill Directory:** \`${skillDir}\`` : '',
+    bundle.length
+      ? `**Bundled Files (use these exact scripts/references/resources!):**\n${bundle.map((f) => `- \`${path.join(skillDir, f).replace(/\\/g, '/')}\``).join('\n')}`
+      : '',
+    '',
+    s.instructions,
+  ];
+  return metaLines.filter((l, i) => l !== '' || i === metaLines.length - 2).join('\n');
+}
+
 function syncSkillsFromDisk() {
   ensureDirectories();
   seedBuiltinSkills();
   const db = getDb();
   let synced = 0;
 
-  function scanSkillDir(dir) {
+  // Map slug -> { file, bundleCount } so workspace/.agents/skills (with scripts/resources) takes precedence!
+  const discovered = new Map();
+
+  function scanRoot(rootDir, { allowTopLevelMd = false } = {}) {
+    if (!fs.existsSync(rootDir)) return;
     let entries = [];
-    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch (_) { return; }
+    try { entries = fs.readdirSync(rootDir, { withFileTypes: true }); } catch (_) { return; }
     for (const entry of entries) {
-      const full = path.join(dir, entry.name);
+      const full = path.join(rootDir, entry.name);
       if (entry.isDirectory()) {
         const candidate = path.join(full, 'SKILL.md');
         if (fs.existsSync(candidate)) {
-          ingestSkillFile(db, candidate, entry.name);
-          synced++;
-        } else {
-          scanSkillDir(full);
+          const raw = fs.readFileSync(candidate, 'utf8');
+          const { meta } = parseSkillMarkdown(raw, entry.name);
+          const slug = slugifySkillName(meta.name || entry.name);
+          const bundleCount = listSkillBundleFiles(candidate).length;
+          const prev = discovered.get(slug);
+          // Prefer whichever copy has more bundled files (scripts/resources/references)
+          if (!prev || bundleCount >= prev.bundleCount) {
+            discovered.set(slug, { file: candidate, fallbackSlug: entry.name, bundleCount });
+          }
         }
-      } else if (entry.isFile() && entry.name.toLowerCase().endsWith('.md')) {
-        ingestSkillFile(db, full, entry.name.replace(/\.md$/i, ''));
-        synced++;
+      } else if (allowTopLevelMd && entry.isFile() && entry.name.toLowerCase().endsWith('.md')) {
+        const fallback = entry.name.replace(/\.md$/i, '');
+        const raw = fs.readFileSync(full, 'utf8');
+        const { meta } = parseSkillMarkdown(raw, fallback);
+        const slug = slugifySkillName(meta.name || fallback);
+        if (!discovered.has(slug)) discovered.set(slug, { file: full, fallbackSlug: fallback, bundleCount: 0 });
       }
     }
   }
 
-  scanSkillDir(PATHS.skills);
+  for (const rootDir of getWorkspaceSkillRoots()) {
+    scanRoot(rootDir, { allowTopLevelMd: rootDir === PATHS.skills });
+  }
+
+  // Clean up bogus auto-imported `references` skill created by the old zip importer bug
+  try {
+    const bogus = db.prepare("SELECT id, file_path FROM skills WHERE slug='references'").get();
+    if (bogus && bogus.file_path && bogus.file_path.startsWith(PATHS.skills)) {
+      const txt = fs.existsSync(bogus.file_path) ? fs.readFileSync(bogus.file_path, 'utf8') : '';
+      if (txt.includes('All templates use 16:9 widescreen') || !fs.existsSync(path.join(path.dirname(bogus.file_path), 'scripts'))) {
+        deleteSkill(bogus.id);
+        discovered.delete('references');
+      }
+    }
+  } catch (_) {}
+
+  for (const info of discovered.values()) {
+    ingestSkillFile(db, info.file, info.fallbackSlug);
+    synced++;
+  }
   return { synced };
 }
 
@@ -82,13 +160,18 @@ function ingestSkillFile(db, skillFile, fallbackSlug) {
   const { meta, body } = parseSkillMarkdown(raw, fallbackSlug);
   const slug = slugifySkillName(meta.name || fallbackSlug);
   const tokEst = estimateTextTokens(body);
-  const existing = db.prepare('SELECT id FROM skills WHERE slug = ?').get(slug);
+  const existing = db.prepare('SELECT id, enabled, auto_load, triggers_json FROM skills WHERE slug = ?').get(slug);
+  // Preserve user-configured triggers if SKILL.md doesn't declare any
+  let triggers = Array.isArray(meta.triggers) ? meta.triggers : [];
+  if (!triggers.length && existing?.triggers_json) {
+    try { const prevT = JSON.parse(existing.triggers_json); if (Array.isArray(prevT) && prevT.length) triggers = prevT; } catch (_) {}
+  }
   if (existing) {
     db.prepare(`UPDATE skills SET name=?, description=?, version=?, triggers_json=?, tags_json=?, instructions=?, file_path=?, token_estimate=?, updated_at=datetime('now') WHERE id=?`)
-      .run(meta.name || slug, meta.description || '', meta.version || '1.0.0', JSON.stringify(meta.triggers || []), JSON.stringify(meta.tags || []), body, skillFile, tokEst, existing.id);
+      .run(meta.name || slug, meta.description || '', meta.version || '1.0.0', JSON.stringify(triggers), JSON.stringify(meta.tags || []), body, skillFile, tokEst, existing.id);
   } else {
     db.prepare(`INSERT INTO skills (id, slug, name, description, version, triggers_json, tags_json, instructions, file_path, scope, enabled, auto_load, token_estimate) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'global', 1, 1, ?)`)
-      .run(crypto.randomUUID(), slug, meta.name || slug, meta.description || '', meta.version || '1.0.0', JSON.stringify(meta.triggers || []), JSON.stringify(meta.tags || []), body, skillFile, tokEst);
+      .run(crypto.randomUUID(), slug, meta.name || slug, meta.description || '', meta.version || '1.0.0', JSON.stringify(triggers), JSON.stringify(meta.tags || []), body, skillFile, tokEst);
   }
 }
 
@@ -97,7 +180,8 @@ function formatRow(r) {
   let triggers = [], tags = [];
   try { triggers = JSON.parse(r.triggers_json || '[]'); } catch (_) {}
   try { tags = JSON.parse(r.tags_json || '[]'); } catch (_) {}
-  return { ...r, triggers, tags, enabled: Boolean(r.enabled), auto_load: Boolean(r.auto_load) };
+  const bundled_files = listSkillBundleFiles(r.file_path);
+  return { ...r, triggers, tags, bundled_files, skill_dir: r.file_path ? path.dirname(r.file_path) : '', enabled: Boolean(r.enabled), auto_load: Boolean(r.auto_load) };
 }
 
 function listSkills({ enabledOnly = false, projectId = null } = {}) {
@@ -112,7 +196,7 @@ function getSkillByIdOrSlug(id) {
   return formatRow(getDb().prepare('SELECT * FROM skills WHERE id=? OR LOWER(slug)=LOWER(?) OR LOWER(name)=LOWER(?)').get(id, id, id));
 }
 
-function saveSkill({ id = null, name, description = '', version = '1.0.0', triggers = [], tags = [], instructions = '', enabled = true, auto_load = true, scope = 'global', projectId = null }) {
+function saveSkill({ id = null, name, description = '', version = '1.0.0', triggers = [], tags = [], instructions = '', enabled = true, auto_load = true, scope = 'global', projectId = null, filePath = null }) {
   ensureDirectories();
   const db = getDb();
   const cleanName = String(name || '').trim();
@@ -120,7 +204,7 @@ function saveSkill({ id = null, name, description = '', version = '1.0.0', trigg
   const slug = slugifySkillName(cleanName);
   const tArr = (Array.isArray(triggers) ? triggers : String(triggers || '').split(',')).map((t) => String(t).trim()).filter(Boolean);
   const gArr = (Array.isArray(tags) ? tags : String(tags || '').split(',')).map((t) => String(t).trim()).filter(Boolean);
-  const skillFile = path.join(PATHS.skills, slug, 'SKILL.md');
+  const skillFile = filePath || path.join(PATHS.skills, slug, 'SKILL.md');
   fs.mkdirSync(path.dirname(skillFile), { recursive: true });
   fs.writeFileSync(skillFile, buildSkillMarkdown({ name: cleanName, description, version, triggers: tArr, tags: gArr, instructions }), 'utf8');
   const tokEst = estimateTextTokens(instructions);
@@ -160,18 +244,57 @@ function deleteSkill(id) {
   return { deleted: true, id };
 }
 
+/**
+ * Full-package ZIP skill importer:
+ * Preserves SKILL.md AND all bundled scripts/, resources/, references/, images, etc.
+ * Never imports references/*.md as bogus standalone skills!
+ */
 function importSkillFromUpload(file) {
+  ensureDirectories();
   const ext = path.extname(file.originalname || '').toLowerCase();
   const imported = [];
   if (ext === '.zip') {
     const zip = new AdmZip(file.path);
-    for (const entry of zip.getEntries()) {
-      if (entry.isDirectory || !entry.entryName.toLowerCase().endsWith('.md')) continue;
-      const raw = entry.getData().toString('utf8');
-      const base = path.basename(path.dirname(entry.entryName));
-      const fallback = base && base !== '.' ? base : path.basename(entry.entryName, '.md');
-      const { meta, body } = parseSkillMarkdown(raw, fallback);
-      imported.push(saveSkill({ name: meta.name, description: meta.description, version: meta.version, triggers: meta.triggers, tags: meta.tags, instructions: body }));
+    const entries = zip.getEntries();
+    // Locate SKILL.md entries (ignore macOS junk)
+    const skillMdEntries = entries.filter((e) => !e.isDirectory && /(^|\/)SKILL\.md$/i.test(e.entryName.replace(/\\/g, '/')) && !e.entryName.includes('__MACOSX'));
+
+    if (skillMdEntries.length) {
+      for (const sm of skillMdEntries) {
+        const normSm = sm.entryName.replace(/\\/g, '/');
+        const prefix = normSm.includes('/') ? normSm.slice(0, normSm.lastIndexOf('/') + 1) : '';
+        const raw = sm.getData().toString('utf8');
+        const folderHint = prefix ? prefix.replace(/\/$/, '').split('/').pop() : path.basename(file.originalname || 'skill.zip', '.zip');
+        const { meta, body } = parseSkillMarkdown(raw, folderHint);
+        const slug = slugifySkillName(meta.name || folderHint);
+        const destRoot = path.resolve(PATHS.skills, slug);
+        fs.mkdirSync(destRoot, { recursive: true });
+
+        for (const e of entries) {
+          if (e.isDirectory || e.entryName.includes('__MACOSX')) continue;
+          const ne = e.entryName.replace(/\\/g, '/');
+          if (prefix && !ne.startsWith(prefix)) continue;
+          const rel = prefix ? ne.slice(prefix.length) : ne;
+          if (!rel || rel.includes('..') || path.isAbsolute(rel)) continue;
+          const outPath = path.resolve(destRoot, rel);
+          if (!outPath.startsWith(destRoot + path.sep) && outPath !== destRoot) continue;
+          fs.mkdirSync(path.dirname(outPath), { recursive: true });
+          fs.writeFileSync(outPath, e.getData());
+        }
+        const skillFile = path.join(destRoot, 'SKILL.md');
+        // Keep original SKILL.md intact on disk (preserves multiline YAML + exact wording!) and index in SQLite
+        ingestSkillFile(getDb(), skillFile, slug);
+        imported.push(getSkillByIdOrSlug(slug));
+      }
+    } else {
+      // Fallback: standalone .md skill zip without SKILL.md
+      for (const entry of entries) {
+        if (entry.isDirectory || !entry.entryName.toLowerCase().endsWith('.md') || entry.entryName.includes('__MACOSX')) continue;
+        const raw = entry.getData().toString('utf8');
+        const fallback = path.basename(entry.entryName, '.md');
+        const { meta, body } = parseSkillMarkdown(raw, fallback);
+        imported.push(saveSkill({ name: meta.name, description: meta.description, version: meta.version, triggers: meta.triggers, tags: meta.tags, instructions: body }));
+      }
     }
   } else {
     const raw = fs.readFileSync(file.path, 'utf8');
@@ -180,6 +303,30 @@ function importSkillFromUpload(file) {
   }
   try { fs.unlinkSync(file.path); } catch (_) {}
   return imported;
+}
+
+function shouldAutoLoadSkill(s, qLower, forcedSet) {
+  const slugL = s.slug.toLowerCase();
+  if (forcedSet.has(slugL) || forcedSet.has(s.id.toLowerCase())) return true;
+  if (qLower.includes(`/${slugL}`) || qLower.includes(slugL)) return true;
+  if (!s.auto_load) return false;
+  if (s.name && qLower.includes(s.name.toLowerCase())) return true;
+  // Explicit triggers
+  if ((s.triggers || []).some((t) => t && qLower.includes(String(t).toLowerCase()))) return true;
+  // Smart keyword matching from description/name when explicit triggers aren't declared
+  if (!(s.triggers || []).length) {
+    const kw = extractAutoKeywords({ name: s.name, slug: s.slug, description: s.description });
+    let hits = 0;
+    for (const k of kw) {
+      const rx = new RegExp(`\\b${k.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i');
+      if (rx.test(qLower)) {
+        if (STRONG_TERMS.has(k)) return true;
+        hits++;
+        if (hits >= 2) return true;
+      }
+    }
+  }
+  return false;
 }
 
 function buildSkillContextBlock({ userText = '', forcedSlugs = [], projectId = null } = {}) {
@@ -191,7 +338,7 @@ function buildSkillContextBlock({ userText = '', forcedSlugs = [], projectId = n
   const loaded = [], catalog = [];
   let tokensSaved = 0;
   for (const s of all) {
-    const hit = !lazy || forcedSet.has(s.slug.toLowerCase()) || forcedSet.has(s.id.toLowerCase()) || qLower.includes(`/${s.slug.toLowerCase()}`) || (s.auto_load && ((s.triggers || []).some((t) => t && qLower.includes(String(t).toLowerCase())) || (s.name && qLower.includes(s.name.toLowerCase()))));
+    const hit = !lazy || shouldAutoLoadSkill(s, qLower, forcedSet);
     if (hit) loaded.push(s);
     else { catalog.push(s); tokensSaved += s.token_estimate || estimateTextTokens(s.instructions); }
   }
@@ -199,12 +346,16 @@ function buildSkillContextBlock({ userText = '', forcedSlugs = [], projectId = n
   for (const s of loaded) bump.run(s.id);
   const parts = [];
   if (catalog.length) {
-    parts.push('## Available Skills Catalog (Lazy Loaded)\nCall `load_skill` with the slug if needed:\n' + catalog.map((s) => `- \`${s.slug}\`: ${s.description}`).join('\n'));
+    parts.push('## Available Skills Catalog (Lazy Loaded)\nCall `load_skill` with the slug if relevant to the user\'s request:\n' + catalog.map((s) => `- \`${s.slug}\`: ${s.description}`).join('\n'));
   }
   if (loaded.length) {
-    parts.push('## Active Loaded Skills\n' + loaded.map((s) => `### Skill: ${s.name} (\`${s.slug}\`)\n${s.instructions}`).join('\n\n'));
+    parts.push('## Active Loaded Skills (FOLLOW STRICTLY AS PER SKILL)\n' + loaded.map(formatLoadedSkill).join('\n\n'));
   }
   return { text: parts.join('\n\n'), loaded, catalogCount: catalog.length, tokensSaved };
 }
 
-module.exports = { syncSkillsFromDisk, listSkills, getSkillByIdOrSlug, saveSkill, toggleSkill, deleteSkill, importSkillFromUpload, buildSkillContextBlock };
+module.exports = {
+  syncSkillsFromDisk, listSkills, getSkillByIdOrSlug, saveSkill,
+  toggleSkill, deleteSkill, importSkillFromUpload, buildSkillContextBlock,
+  formatLoadedSkill, listSkillBundleFiles,
+};

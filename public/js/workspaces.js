@@ -367,7 +367,7 @@ print("Files:", os.listdir(".")[:20])</textarea>
           </div>
           <div class="ws-card">
             <div class="ws-card-head"><strong>Installed Skills (SKILL.md)</strong><span class="badge cyan">${skills.length}</span></div>
-            ${skills.map((s) => `<div class="sup-log-item"><div class="sup-log-head"><strong>${esc(s.name)} <span class="badge cyan">/${esc(s.slug)}</span></strong><span class="badge ${s.enabled ? 'green' : ''}">${s.enabled ? 'ON' : 'OFF'}</span></div><div style="color:var(--text-2);font-size:11.5px">${esc(s.description || '')}</div></div>`).join('') || '<div class="muted-empty">No skills loaded yet.</div>'}
+            ${skills.map((s) => `<div class="sup-log-item"><div class="sup-log-head"><strong>${esc(s.name)} <span class="badge cyan">/${esc(s.slug)}</span> ${(s.bundled_files || []).length ? `<span class="badge green">${s.bundled_files.length} files</span>` : ''}</strong><span class="badge ${s.enabled ? 'green' : ''}">${s.enabled ? 'ON' : 'OFF'}</span></div><div style="color:var(--text-2);font-size:11.5px">${esc(s.description || '')}</div></div>`).join('') || '<div class="muted-empty">No skills loaded yet.</div>'}
           </div>
         </div>
       </div>`;

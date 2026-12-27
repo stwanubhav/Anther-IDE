@@ -164,9 +164,13 @@ async function executeToolCall({ toolName, args = {}, parseError = null, context
         break;
       }
       case 'load_skill': {
-        const s = skillService.getSkillByIdOrSlug(args.slug);
-        if (!s) throw new Error(`Skill "${args.slug}" not found.`);
-        result = `# Skill Loaded: ${s.name}\n\n${s.instructions}`;
+        let s = skillService.getSkillByIdOrSlug(args.slug);
+        if (!s) {
+          skillService.syncSkillsFromDisk();
+          s = skillService.getSkillByIdOrSlug(args.slug);
+        }
+        if (!s) throw new Error(`Skill "${args.slug}" not found. Available: ${skillService.listSkills({ enabledOnly: true }).map((x) => x.slug).join(', ')}`);
+        result = `# Skill Loaded — Follow Strictly\n\n${skillService.formatLoadedSkill(s)}`;
         break;
       }
       case 'update_focus': {

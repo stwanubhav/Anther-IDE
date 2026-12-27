@@ -6,7 +6,7 @@ const { getDb, getSetting } = require('../db');
 const { streamChatCompletion, getProviderInternal, getModelMeta, isRetryableError } = require('./aiProviders');
 const { getToolDefinitions, executeToolCall, parseFallbackXmlToolCalls, PARALLEL_SAFE_TOOLS } = require('./toolEngine');
 const { buildMemoryContextBlock, captureHeuristicMemories } = require('./memoryService');
-const { buildSkillContextBlock } = require('./skillService');
+const { buildSkillContextBlock, syncSkillsFromDisk } = require('./skillService');
 const { recordTokenUsage } = require('./tokenService');
 const { listDirectoryTree } = require('./workspaceService');
 const { estimateMessagesTokens, estimateTextTokens } = require('../utils/tokens');
@@ -311,6 +311,8 @@ function startBackgroundAgentTurn({
         if (cmp.compacted) emit('compacted', cmp);
       }
 
+      // Re-sync skills from both /skills and workspace/.agents/skills so newly unpacked skills load immediately!
+      try { syncSkillsFromDisk(); } catch (_) {}
       const memCtx = buildMemoryContextBlock({ query: userMessage, projectId: conv.project_id });
       const skillCtx = buildSkillContextBlock({ userText: userMessage, forcedSlugs: forcedSkills, projectId: conv.project_id });
       const optSaved = (memCtx.tokensSaved || 0) + (skillCtx.tokensSaved || 0);
